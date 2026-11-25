@@ -6,11 +6,49 @@
  *
  * Real-time event subscription is in the separate GroweroTrigger node.
  *
- * Notable surface (matches /api/v1):
- *   - create accepts platforms[] (multi-channel), mediaUrls[], idempotencyKey
- *   - list supports cursor pagination + platform / from / to / q filters
- *   - update edits PENDING posts only
+ * What POST /api/v1/posts accepts today, and so what this node offers:
+ *   - LinkedIn, text only. Any other platform is refused by the API with
+ *     422 UNSUPPORTED_SCHEDULED_DESTINATION, and media with 422
+ *     MEDIA_NOT_SUPPORTED; nothing is scheduled.
+ *   - accountId picks the LinkedIn account when more than one is connected
+ *     (422 AMBIGUOUS_SCHEDULED_ACCOUNT without it).
+ *   - Idempotency-Key makes a retried create return the original post.
+ *   - list supports cursor pagination + status / platform / from / to / q.
+ *   - update edits a post only while it is still scheduled.
+ *
+ * A workflow saved with an older version of this node may still carry other
+ * platforms or media URLs. They are sent as saved, so the API refuses them and
+ * the node fails with the API's code: nothing is silently dropped or posted to
+ * LinkedIn instead.
  */
+
+// The platforms the API will schedule to. A list, so adding one is one line.
+const SCHEDULABLE_PLATFORMS = [
+  { name: 'LinkedIn', value: 'linkedin' },
+];
+
+/**
+ * Turn a failed API call into an error that names the API's own `code` and
+ * message, e.g. "Growero API 422 AMBIGUOUS_SCHEDULED_ACCOUNT: ...". n8n's
+ * default message for a non-2xx is only the status line.
+ */
+function groweroError(err) {
+  const response = (err && (err.response || (err.cause && err.cause.response))) || {};
+  const status = response.status || response.statusCode || (err && (err.httpCode || err.statusCode));
+  let body = response.body !== undefined ? response.body : response.data;
+  if (typeof body === 'string') {
+    try { body = JSON.parse(body); } catch { body = { error: body }; }
+  }
+  if (!body || typeof body !== 'object') return err;
+  const message = body.message || body.error || 'Request failed';
+  const out = new Error(`Growero API ${status || ''} ${body.code || ''}: ${message}`.replace(/\s+/g, ' ').trim());
+  out.code = body.code || null;
+  out.httpCode = status ? String(status) : undefined;
+  out.response = body;
+  out.cause = err;
+  return out;
+}
+
 class Growero {
   constructor() {
     this.description = {
@@ -88,8 +126,11 @@ class Growero {
               options: [
                 { name: 'Any', value: '' },
                 { name: 'Scheduled', value: 'scheduled' },
+                { name: 'Publishing', value: 'publishing' },
                 { name: 'Published', value: 'published' },
+                { name: 'Partially published', value: 'partially_published' },
                 { name: 'Failed', value: 'failed' },
+                { name: 'Unknown', value: 'unknown' },
               ],
             },
             {
@@ -141,20 +182,26 @@ class Growero {
           name: 'platforms',
           type: 'multiOptions',
           required: true,
-          options: [
-            { name: 'LinkedIn', value: 'linkedin' },
-            { name: 'X (Twitter)', value: 'x' },
-            { name: 'Facebook', value: 'facebook' },
-            { name: 'Instagram', value: 'instagram' },
-            { name: 'Threads', value: 'threads' },
-            { name: 'Bluesky', value: 'bluesky' },
-            { name: 'TikTok', value: 'tiktok' },
-            { name: 'Reddit', value: 'reddit' },
-            { name: 'Pinterest', value: 'pinterest' },
-          ],
+          options: SCHEDULABLE_PLATFORMS,
           default: ['linkedin'],
           displayOptions: { show: { resource: ['post'], operation: ['create'] } },
-          description: 'One or more platforms. Cross-posting in one call.',
+          description: 'The API schedules LinkedIn posts only today. Any other platform is refused (UNSUPPORTED_SCHEDULED_DESTINATION) and nothing is scheduled.',
+        },
+        {
+          displayName: 'LinkedIn account ID',
+          name: 'accountId',
+          type: 'string',
+          default: '',
+          displayOptions: { show: { resource: ['post'], operation: ['create'] } },
+          description: 'The LinkedIn member ID to publish as. Required when more than one LinkedIn account is connected to Growero (the API answers AMBIGUOUS_SCHEDULED_ACCOUNT without it); leave empty with one account.',
+        },
+        {
+          displayName: 'Workspace ID',
+          name: 'workspaceId',
+          type: 'string',
+          default: '',
+          displayOptions: { show: { resource: ['post'], operation: ['create'] } },
+          description: 'Optional. A Growero workspace you can edit.',
         },
         {
           displayName: 'Scheduled at (ISO 8601)',
@@ -165,13 +212,14 @@ class Growero {
           description: 'Leave empty to publish on the next cron tick.',
         },
         {
-          displayName: 'Media URLs',
+          displayName: 'Media URLs (not supported yet)',
           name: 'mediaUrls',
           type: 'string',
           typeOptions: { rows: 3 },
           default: '',
-          placeholder: 'https://… , https://… (comma- or newline-separated)',
+          placeholder: 'Leave empty',
           displayOptions: { show: { resource: ['post'], operation: ['create', 'update'] } },
+          description: 'Leave empty. The API schedules text-only posts today: a post with media is refused (MEDIA_NOT_SUPPORTED) and nothing is scheduled.',
         },
         {
           displayName: 'Idempotency key',
@@ -179,7 +227,7 @@ class Growero {
           type: 'string',
           default: '',
           displayOptions: { show: { resource: ['post'], operation: ['create'] } },
-          description: 'Optional. Same key within 24h returns the original post — safe under n8n retries.',
+          description: 'Optional. Repeating the same key with the same post returns the original post instead of scheduling a second one, so the node is safe under n8n retries. The same key with a different post is refused (IDEMPOTENCY_KEY_REUSED).',
         },
 
         // -------- UPDATE --------
@@ -203,17 +251,8 @@ class Growero {
           name: 'updatePlatforms',
           type: 'multiOptions',
           default: [],
-          options: [
-            { name: 'LinkedIn', value: 'linkedin' },
-            { name: 'X (Twitter)', value: 'x' },
-            { name: 'Facebook', value: 'facebook' },
-            { name: 'Instagram', value: 'instagram' },
-            { name: 'Threads', value: 'threads' },
-            { name: 'Bluesky', value: 'bluesky' },
-            { name: 'TikTok', value: 'tiktok' },
-            { name: 'Reddit', value: 'reddit' },
-            { name: 'Pinterest', value: 'pinterest' },
-          ],
+          options: SCHEDULABLE_PLATFORMS,
+          description: 'The API schedules LinkedIn posts only today.',
           displayOptions: { show: { resource: ['post'], operation: ['update'] } },
         },
       ],
@@ -227,6 +266,15 @@ class Growero {
     const parseMediaCsv = (s) => {
       if (!s) return [];
       return String(s).split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
+    };
+
+    // Every API call goes through here so a refusal carries the API's code.
+    const call = async (options) => {
+      try {
+        return await this.helpers.httpRequestWithAuthentication.call(this, 'groweroApi', options);
+      } catch (err) {
+        throw groweroError(err);
+      }
     };
 
     for (let i = 0; i < items.length; i++) {
@@ -251,9 +299,8 @@ class Growero {
           if (filters.q) qs.q = filters.q;
           if (cursor) qs.cursor = cursor;
 
-          const resp = await this.helpers.httpRequestWithAuthentication.call(
-            this, 'groweroApi',
-            { method: 'GET', url: '/api/v1/posts', qs },
+          const resp = await call(
+          { method: 'GET', url: '/api/v1/posts', qs },
           );
           for (const row of (resp.data || [])) collected.push(row);
           cursor = resp.pagination && resp.pagination.nextCursor;
@@ -269,8 +316,7 @@ class Growero {
       let response;
       if (operation === 'get') {
         const postId = this.getNodeParameter('postId', i);
-        response = await this.helpers.httpRequestWithAuthentication.call(
-          this, 'groweroApi',
+        response = await call(
           { method: 'GET', url: `/api/v1/posts/${encodeURIComponent(postId)}` },
         );
       } else if (operation === 'create') {
@@ -280,15 +326,19 @@ class Growero {
         };
         const scheduledAt = this.getNodeParameter('scheduledAt', i);
         if (scheduledAt) body.scheduledAt = scheduledAt;
-        const mediaUrls = parseMediaCsv(this.getNodeParameter('mediaUrls', i));
+        const accountId = this.getNodeParameter('accountId', i, '');
+        if (accountId) body.accountId = String(accountId).trim();
+        const workspaceId = this.getNodeParameter('workspaceId', i, '');
+        if (workspaceId) body.workspaceId = String(workspaceId).trim();
+        // Sent as saved (see the file header): the API refuses media today.
+        const mediaUrls = parseMediaCsv(this.getNodeParameter('mediaUrls', i, ''));
         if (mediaUrls.length) body.mediaUrls = mediaUrls;
 
         const headers = {};
-        const idempotencyKey = this.getNodeParameter('idempotencyKey', i);
+        const idempotencyKey = this.getNodeParameter('idempotencyKey', i, '');
         if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
 
-        response = await this.helpers.httpRequestWithAuthentication.call(
-          this, 'groweroApi',
+        response = await call(
           { method: 'POST', url: '/api/v1/posts', body, json: true, headers },
         );
       } else if (operation === 'update') {
@@ -300,17 +350,15 @@ class Growero {
         if (s) body.scheduledAt = s;
         const p = this.getNodeParameter('updatePlatforms', i);
         if (Array.isArray(p) && p.length) body.platforms = p;
-        const mediaUrls = parseMediaCsv(this.getNodeParameter('mediaUrls', i));
+        const mediaUrls = parseMediaCsv(this.getNodeParameter('mediaUrls', i, ''));
         if (mediaUrls.length) body.mediaUrls = mediaUrls;
 
-        response = await this.helpers.httpRequestWithAuthentication.call(
-          this, 'groweroApi',
+        response = await call(
           { method: 'PATCH', url: `/api/v1/posts/${encodeURIComponent(postId)}`, body, json: true },
         );
       } else if (operation === 'delete') {
         const postId = this.getNodeParameter('postId', i);
-        response = await this.helpers.httpRequestWithAuthentication.call(
-          this, 'groweroApi',
+        response = await call(
           { method: 'DELETE', url: `/api/v1/posts/${encodeURIComponent(postId)}` },
         );
         response = response || { deleted: true };
@@ -324,4 +372,4 @@ class Growero {
   }
 }
 
-module.exports = { Growero };
+module.exports = { Growero, groweroError, SCHEDULABLE_PLATFORMS };
