@@ -52,7 +52,8 @@
     "clean": "rm -rf dist",
     "build": "npm run clean && mkdir -p dist/nodes/Growero dist/credentials && cp -R nodes/Growero/* dist/nodes/Growero/ && cp -R credentials/* dist/credentials/",
     "prepublishOnly": "npm run build",
-    "lint": "echo 'plug eslint here when ready'"
+    "lint": "echo 'plug eslint here when ready'",
+    "test": "node --test"
   },
   "private": false
 }

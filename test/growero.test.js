@@ -1,0 +1,298 @@
+/**
+ * Contract tests for the Growero n8n nodes.
+ *
+ * The node runs against a real HTTP server started here, standing in for the
+ * Growero API. The server records every request, so each case asserts the EXACT
+ * request the node sends (method, path, query, headers, JSON body) against the
+ * /api/v1 contract, and that the API's refusals reach the workflow with the
+ * API's own code.
+ *
+ *   npm test        (node --test, no dependencies)
+ */
+const { test, before, after, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const crypto = require('node:crypto');
+
+const { Growero, groweroError, SCHEDULABLE_PLATFORMS } = require('../nodes/Growero/Growero.node.js');
+const { GroweroTrigger, verifySignature } = require('../nodes/Growero/GroweroTrigger.node.js');
+const { GroweroApi } = require('../credentials/GroweroApi.credentials.js');
+
+const API_KEY = 'growero_test_abcdefghijklmnop';
+let server;
+let baseUrl;
+/** Requests received: { method, path, query, headers, body }. */
+let seen = [];
+/** (request) => { status, body } for the next requests. */
+let respond;
+
+before(async () => {
+  server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const url = new URL(req.url, 'http://stub');
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const request = {
+        method: req.method,
+        path: url.pathname,
+        query: Object.fromEntries(url.searchParams),
+        headers: req.headers,
+        body: raw ? JSON.parse(raw) : undefined,
+      };
+      seen.push(request);
+      const { status = 200, body } = respond(request);
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(body === undefined ? '' : JSON.stringify(body));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+});
+after(() => new Promise((r) => server.close(r)));
+beforeEach(() => {
+  seen = [];
+  respond = () => ({ status: 200, body: { success: true, data: { id: 'p1' } } });
+});
+
+/**
+ * What n8n gives a node: parameters per item and an authenticated HTTP helper.
+ * The helper applies the credential exactly as GroweroApi.authenticate declares
+ * (Authorization: Bearer <key>) and rejects a non-2xx the way n8n does, with the
+ * response on the error.
+ */
+function context(parameters, { items = [{ json: {} }] } = {}) {
+  const credential = new GroweroApi();
+  assert.equal(credential.authenticate.properties.headers.Authorization, '=Bearer {{$credentials.apiKey}}');
+  return {
+    getInputData: () => items,
+    getNodeParameter: (name, _i, fallback) => (name in parameters ? parameters[name] : fallback),
+    helpers: {
+      async httpRequestWithAuthentication(credentialName, options) {
+        assert.equal(credentialName, 'groweroApi');
+        const url = new URL(options.url, baseUrl);
+        for (const [k, v] of Object.entries(options.qs || {})) url.searchParams.set(k, String(v));
+        const response = await fetch(url, {
+          method: options.method,
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${API_KEY}`,
+            ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+            ...(options.headers || {}),
+          },
+          body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        });
+        const text = await response.text();
+        const body = text ? JSON.parse(text) : undefined;
+        if (!response.ok) {
+          throw Object.assign(new Error(`Request failed with status code ${response.status}`), {
+            response: { status: response.status, body },
+          });
+        }
+        return body;
+      },
+    },
+  };
+}
+const run = (parameters) => new Growero().execute.call(context({ resource: 'post', ...parameters }));
+const refusal = (status, code, error) => () => ({ status, body: { success: false, code, error, message: error } });
+
+test('the credential test calls GET /api/v1/whoami with the key as a Bearer token', () => {
+  const { request } = new GroweroApi().test;
+  assert.equal(request.method, 'GET');
+  assert.equal(request.url, '/api/v1/whoami');
+  assert.equal(request.headers.Authorization, '=Bearer {{$credentials.apiKey}}');
+});
+
+test('create offers only the platforms the API schedules to', () => {
+  const properties = new Growero().description.properties;
+  const platforms = properties.find((p) => p.name === 'platforms');
+  assert.deepEqual(platforms.options, [{ name: 'LinkedIn', value: 'linkedin' }]);
+  assert.deepEqual(platforms.default, ['linkedin']);
+  assert.deepEqual(properties.find((p) => p.name === 'updatePlatforms').options, SCHEDULABLE_PLATFORMS);
+  assert.match(properties.find((p) => p.name === 'mediaUrls').displayName, /not supported/i);
+  assert.ok(properties.find((p) => p.name === 'accountId'));
+});
+
+test('create sends exactly { text, platforms } for a minimal post', async () => {
+  const [[out]] = await run({ operation: 'create', text: 'Hello', platforms: ['linkedin'], scheduledAt: '', mediaUrls: '', idempotencyKey: '' });
+  assert.equal(seen.length, 1);
+  const [request] = seen;
+  assert.equal(request.method, 'POST');
+  assert.equal(request.path, '/api/v1/posts');
+  assert.equal(request.headers.authorization, `Bearer ${API_KEY}`);
+  assert.equal(request.headers['content-type'], 'application/json');
+  assert.equal(request.headers['idempotency-key'], undefined);
+  assert.deepEqual(request.body, { text: 'Hello', platforms: ['linkedin'] });
+  assert.deepEqual(out.json, { success: true, data: { id: 'p1' } });
+});
+
+test('create sends accountId, workspaceId, scheduledAt and the Idempotency-Key header', async () => {
+  await run({
+    operation: 'create',
+    text: 'Hello',
+    platforms: ['linkedin'],
+    scheduledAt: '2099-05-11T12:00:00Z',
+    accountId: ' urn-li-abc123 ',
+    workspaceId: 'ws_1',
+    mediaUrls: '',
+    idempotencyKey: 'run-42',
+  });
+  const [request] = seen;
+  assert.deepEqual(request.body, {
+    text: 'Hello',
+    platforms: ['linkedin'],
+    scheduledAt: '2099-05-11T12:00:00Z',
+    accountId: 'urn-li-abc123',
+    workspaceId: 'ws_1',
+  });
+  assert.equal(request.headers['idempotency-key'], 'run-42');
+});
+
+test('a workflow saved with another platform or media is sent as saved and fails with the API\'s code', async () => {
+  respond = refusal(422, 'UNSUPPORTED_SCHEDULED_DESTINATION', 'Only LinkedIn can be scheduled through the API.');
+  await assert.rejects(
+    run({ operation: 'create', text: 'Hello', platforms: ['linkedin', 'x'], mediaUrls: '' }),
+    (err) => {
+      assert.match(err.message, /^Growero API 422 UNSUPPORTED_SCHEDULED_DESTINATION: Only LinkedIn/);
+      assert.equal(err.code, 'UNSUPPORTED_SCHEDULED_DESTINATION');
+      return true;
+    },
+  );
+  assert.deepEqual(seen[0].body.platforms, ['linkedin', 'x']); // not rewritten to LinkedIn
+
+  seen = [];
+  respond = refusal(422, 'MEDIA_NOT_SUPPORTED', 'Media is not supported through the API yet.');
+  await assert.rejects(
+    run({ operation: 'create', text: 'Hello', platforms: ['linkedin'], mediaUrls: 'https://a.example/1.png, https://a.example/2.png' }),
+    /Growero API 422 MEDIA_NOT_SUPPORTED/,
+  );
+  assert.deepEqual(seen[0].body.mediaUrls, ['https://a.example/1.png', 'https://a.example/2.png']); // not dropped
+});
+
+test('the account refusal a multi-account user gets names accountId', async () => {
+  respond = refusal(422, 'AMBIGUOUS_SCHEDULED_ACCOUNT', 'Several LinkedIn accounts are connected. Pass accountId.');
+  await assert.rejects(
+    run({ operation: 'create', text: 'Hello', platforms: ['linkedin'] }),
+    /Growero API 422 AMBIGUOUS_SCHEDULED_ACCOUNT: Several LinkedIn accounts are connected\. Pass accountId\./,
+  );
+});
+
+test('list sends limit and filters as query parameters and follows the cursor', async () => {
+  const pages = [
+    { success: true, data: [{ id: 'a' }, { id: 'b' }], pagination: { nextCursor: 'CUR2', hasMore: true } },
+    { success: true, data: [{ id: 'c' }], pagination: { nextCursor: null, hasMore: false } },
+  ];
+  respond = () => ({ status: 200, body: pages.shift() });
+  const [out] = await run({
+    operation: 'list',
+    returnAll: true,
+    filters: { status: 'scheduled', platform: 'linkedin', from: '2099-01-01T00:00:00Z', q: 'launch' },
+  });
+  assert.deepEqual(out.map((o) => o.json.id), ['a', 'b', 'c']);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].method, 'GET');
+  assert.equal(seen[0].path, '/api/v1/posts');
+  assert.deepEqual(seen[0].query, { limit: '200', status: 'scheduled', platform: 'linkedin', from: '2099-01-01T00:00:00Z', q: 'launch' });
+  assert.equal(seen[1].query.cursor, 'CUR2');
+  assert.equal(seen[0].body, undefined);
+});
+
+test('the status filter offers the API\'s whole status vocabulary', () => {
+  const filters = new Growero().description.properties.find((p) => p.name === 'filters');
+  const statuses = filters.options.find((o) => o.name === 'status').options.map((o) => o.value);
+  assert.deepEqual(statuses, ['', 'scheduled', 'publishing', 'published', 'partially_published', 'failed', 'unknown']);
+});
+
+test('get, update and delete address one post by its escaped id', async () => {
+  await run({ operation: 'get', postId: 'a/b' });
+  assert.equal(seen[0].method, 'GET');
+  assert.equal(seen[0].path, '/api/v1/posts/a%2Fb');
+
+  seen = [];
+  await run({ operation: 'update', postId: 'p1', updateText: 'Edited', updateScheduledAt: '', updatePlatforms: [], mediaUrls: '' });
+  assert.equal(seen[0].method, 'PATCH');
+  assert.equal(seen[0].path, '/api/v1/posts/p1');
+  assert.deepEqual(seen[0].body, { text: 'Edited' });
+
+  seen = [];
+  respond = () => ({ status: 204 });
+  const [[out]] = await run({ operation: 'delete', postId: 'p1' });
+  assert.equal(seen[0].method, 'DELETE');
+  assert.equal(seen[0].path, '/api/v1/posts/p1');
+  assert.deepEqual(out.json, { deleted: true });
+});
+
+test('an edit conflict reaches the workflow with its code', async () => {
+  respond = refusal(409, 'IMMUTABLE_STATUS', 'Cannot edit a post in status PUBLISHED');
+  await assert.rejects(run({ operation: 'update', postId: 'p1', updateText: 'x' }), (err) => err.code === 'IMMUTABLE_STATUS' && err.httpCode === '409');
+});
+
+test('groweroError leaves an error without an API body untouched', () => {
+  const network = new Error('getaddrinfo ENOTFOUND api.growero.io');
+  assert.equal(groweroError(network), network);
+});
+
+test('the trigger verifies the signature Growero sends, over the raw body', () => {
+  const secret = 'whsec_test_secret';
+  const body = JSON.stringify({ id: 'evt_1', type: 'post.published', created: 1, data: { b: 1, 1: 2 } });
+  const t = Math.floor(Date.now() / 1000);
+  const v1 = crypto.createHmac('sha256', secret).update(`${t}.${body}`).digest('hex');
+  assert.equal(verifySignature(secret, body, `t=${t},v1=${v1}`), true);
+  assert.equal(verifySignature('whsec_other', body, `t=${t},v1=${v1}`), false);
+  assert.equal(verifySignature(secret, body.replace('evt_1', 'evt_2'), `t=${t},v1=${v1}`), false);
+  const old = t - 6 * 60;
+  const stale = crypto.createHmac('sha256', secret).update(`${old}.${body}`).digest('hex');
+  assert.equal(verifySignature(secret, body, `t=${old},v1=${stale}`), false);
+});
+
+test('the trigger accepts a signed delivery and emits the event; a forged one gets 401', async () => {
+  const secret = 'whsec_test_secret';
+  // Integer-like keys: re-serialising the parsed body would reorder them and
+  // break the signature, which is why the raw body is what gets verified.
+  const raw = '{"id":"evt_9","type":"post.published","created":5,"data":{"b":1,"1":2}}';
+  const t = Math.floor(Date.now() / 1000);
+  const header = `t=${t},v1=${crypto.createHmac('sha256', secret).update(`${t}.${raw}`).digest('hex')}`;
+  const ctx = (headers, staticData) => ({
+    getRequestObject: () => ({ headers, body: JSON.parse(raw), rawBody: Buffer.from(raw) }),
+    getWorkflowStaticData: () => staticData,
+  });
+  const trigger = new GroweroTrigger();
+
+  const ok = await trigger.webhook.call(ctx({ 'x-growero-signature': header }, { signingSecret: secret }));
+  assert.deepEqual(ok.workflowData[0][0].json, { eventId: 'evt_9', eventType: 'post.published', created: 5, data: { 1: 2, b: 1 } });
+
+  const forged = await trigger.webhook.call(ctx({ 'x-growero-signature': `t=${t},v1=${'0'.repeat(64)}` }, { signingSecret: secret }));
+  assert.equal(forged.webhookResponse.statusCode, 401);
+  const unsigned = await trigger.webhook.call(ctx({}, { signingSecret: secret }));
+  assert.equal(unsigned.webhookResponse.statusCode, 401);
+});
+
+test('activating the trigger registers the webhook URL and keeps the returned secret', async () => {
+  respond = () => ({ status: 201, body: { success: true, data: { id: 'ep_1', signingSecret: 'whsec_once' } } });
+  const staticData = {};
+  const ctx = {
+    getNodeWebhookUrl: () => 'https://n8n.example/webhook/growero',
+    getNodeParameter: (name) => ({ events: ['post.published', 'post.failed'], description: 'n8n trigger' }[name]),
+    getCredentials: async () => ({ baseUrl, apiKey: API_KEY }),
+    getWorkflowStaticData: () => staticData,
+    helpers: {
+      httpRequest: async (options) => {
+        const response = await fetch(options.url, {
+          method: options.method,
+          headers: { 'Content-Type': 'application/json', ...options.headers },
+          body: options.body ? JSON.stringify(options.body) : undefined,
+        });
+        return response.json();
+      },
+    },
+  };
+  assert.equal(await new GroweroTrigger().webhookMethods.default.create.call(ctx), true);
+  assert.equal(seen[0].method, 'POST');
+  assert.equal(seen[0].path, '/api/v1/webhooks/endpoints');
+  assert.equal(seen[0].headers.authorization, `Bearer ${API_KEY}`);
+  assert.deepEqual(seen[0].body, {
+    url: 'https://n8n.example/webhook/growero', events: ['post.published', 'post.failed'], description: 'n8n trigger',
+  });
+  assert.deepEqual(staticData, { endpointId: 'ep_1', signingSecret: 'whsec_once' });
+});
