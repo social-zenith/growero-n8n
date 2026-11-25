@@ -2,7 +2,7 @@
 
 [n8n](https://n8n.io) community node for [Growero](https://growero.io) — schedule social posts, list scheduled posts, and react to publish events from any n8n workflow.
 
-Supports **9 channels**: LinkedIn, X (Twitter), Facebook, Instagram, Threads, Bluesky, TikTok, Reddit, Pinterest.
+**What it schedules today:** LinkedIn text posts. That is what the Growero API accepts; other platforms and media are refused by the API and are not offered by the node. Posts you made in the Growero app on any platform still show up in **List**.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![n8n community node](https://img.shields.io/badge/n8n-community%20node-orange)](https://docs.n8n.io/integrations/community-nodes/)
@@ -13,7 +13,7 @@ Supports **9 channels**: LinkedIn, X (Twitter), Facebook, Instagram, Threads, Bl
 
 Growero is an AI-powered social media management platform. This node lets you wire Growero into n8n workflows so you can:
 
-- **Auto-publish** content from any source (RSS feeds, databases, AI generators) to one or many social channels
+- **Auto-publish** content from any source (RSS feeds, databases, AI generators) to LinkedIn
 - **Trigger downstream automations** when a post publishes (notify Slack, log to a sheet, generate a follow-up draft)
 - **Bulk-import** scheduled posts from CSVs, spreadsheets, or another scheduler you're migrating from
 
@@ -60,10 +60,43 @@ Your key is stored encrypted in n8n's credential store and is never logged.
 
 | Operation | What it does | Required scope |
 |---|---|---|
-| **List** | Get up to 200 posts, optionally filtered by status | `posts:read` |
+| **List** | Get posts (cursor pagination), filtered by status, platform, date range or text | `posts:read` |
 | **Get** | Fetch a single post by ID | `posts:read` |
-| **Create** | Schedule a new post on any of 9 platforms | `posts:write` |
+| **Create** | Schedule a LinkedIn text post | `posts:write` |
+| **Update** | Edit the text or time of a post that is still scheduled | `posts:write` |
 | **Delete** | Delete a scheduled post | `posts:write` |
+
+API keys need the Growero **Pro** or **Business** plan.
+
+#### Create: fields
+
+| Field | Notes |
+|---|---|
+| **Text** | Required, up to 3000 characters. |
+| **Platforms** | LinkedIn. |
+| **LinkedIn account ID** | Required when more than one LinkedIn account is connected to Growero; leave empty with one. |
+| **Workspace ID** | Optional. |
+| **Scheduled at** | ISO 8601. Empty publishes on the next scheduler tick. |
+| **Idempotency key** | Optional. Repeating the key with the same post returns the original post instead of scheduling a second one, so retries are safe. |
+
+#### When the API refuses a request
+
+The node fails with the API's own code and message, for example `Growero API 422 AMBIGUOUS_SCHEDULED_ACCOUNT: ...`. Nothing is scheduled when a request is refused.
+
+| Code | Meaning |
+|---|---|
+| `UNSUPPORTED_SCHEDULED_DESTINATION` | A platform other than LinkedIn was sent (a workflow saved with an older version of this node). |
+| `MEDIA_NOT_SUPPORTED` | Media URLs were sent. The API schedules text-only posts today. |
+| `AMBIGUOUS_SCHEDULED_ACCOUNT` | Several LinkedIn accounts are connected: set **LinkedIn account ID**. |
+| `LINKEDIN_NOT_CONNECTED` | Connect LinkedIn in the Growero app first. |
+| `IDEMPOTENCY_KEY_REUSED` | The idempotency key was already used for a different post. |
+| `PRO_PLAN_REQUIRED` | The key's account is not on Pro or Business. |
+| `MISSING_SCOPE` | The key lacks `posts:read` / `posts:write`. |
+| `RATE_LIMITED` | Over 60 requests/min, or 30 writes/min, for this key. |
+
+### Node: **Growero Trigger**
+
+Starts a workflow when a Growero event fires (`post.published`, `post.failed`, `post.created`, `post.updated`, `post.deleted`). Activating the workflow registers a webhook with Growero (the key needs `webhooks:write`); deactivating removes it. Every delivery is verified against its `X-Growero-Signature` before the workflow runs.
 
 ### Example workflow — RSS-to-Growero
 ```
@@ -79,14 +112,8 @@ Growero (Post → Create, platform: linkedin)
 ```
 
 ### Example workflow — react to publishes
-> Today this requires polling the Growero API; native trigger nodes are on the roadmap.
-
 ```
-Cron (every 5 minutes)
-  ↓
-Growero (Post → List, status: published)
-  ↓
-IF (post not yet seen by this workflow)
+Growero Trigger (event: post.published)
   ↓
 Slack (post a message in #marketing)
 ```
@@ -114,7 +141,8 @@ npm audit signatures n8n-nodes-growero
 
 ## Roadmap
 
-- [ ] **Trigger node**: real-time webhook trigger when a post publishes (currently polling-only)
+- [x] **Trigger node**: real-time webhook trigger when a post publishes
+- [ ] **More platforms and media**: offered here when the Growero API schedules them
 - [ ] **Resource: Webhook** — manage Growero outbound webhooks from n8n
 - [ ] **Resource: Inbox** — read comments / mentions, suggest AI replies
 - [ ] **Resource: RSS feed** — wire Growero RSS AutoPost from n8n

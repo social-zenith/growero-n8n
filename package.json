@@ -1,7 +1,7 @@
 {
   "name": "n8n-nodes-growero",
   "version": "0.2.1",
-  "description": "n8n community node for Growero — schedule social posts, list scheduled, fetch analytics from any workflow. Supports LinkedIn, X, Facebook, Instagram, Threads, Bluesky, TikTok, Reddit, Pinterest.",
+  "description": "n8n community node for Growero — schedule LinkedIn posts, list and manage scheduled posts, and react to publish events from any workflow.",
   "license": "MIT",
   "author": {
     "name": "Yash Khivasara",
