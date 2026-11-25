@@ -185,10 +185,13 @@ class GroweroTrigger {
     const secret = webhookData.signingSecret;
     const header = req.headers['x-growero-signature'];
 
-    // raw body for HMAC: n8n parses JSON body, so we re-stringify with the
-    // same canonical form Growero used. Growero signs JSON.stringify(payload)
-    // — see webhookSignature.sign() in the backend service.
-    const rawBody = JSON.stringify(req.body || {});
+    // The signature covers the exact bytes Growero sent, so verify those when
+    // n8n kept them (req.rawBody). Re-serialising the parsed body is only a
+    // fallback: it matches what Growero signs (JSON.stringify of the payload)
+    // except where parsing reorders keys, e.g. integer-like keys.
+    const rawBody = req.rawBody !== undefined && req.rawBody !== null
+      ? (Buffer.isBuffer(req.rawBody) ? req.rawBody.toString('utf8') : String(req.rawBody))
+      : JSON.stringify(req.body || {});
 
     if (!secret) {
       return { webhookResponse: { statusCode: 401, body: 'No signing secret stored' } };
@@ -215,4 +218,4 @@ class GroweroTrigger {
   }
 }
 
-module.exports = { GroweroTrigger };
+module.exports = { GroweroTrigger, verifySignature };
