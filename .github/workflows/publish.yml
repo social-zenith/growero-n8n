@@ -86,6 +86,9 @@ jobs:
       - name: Install dependencies (none — sanity step only)
         run: npm install --no-audit --no-fund
 
+      - name: Run tests
+        run: npm test --if-present
+
       - name: Build (mirrors source → dist/)
         run: npm run build
 
@@ -93,7 +96,7 @@ jobs:
         run: |
           npm pack --dry-run 2>&1 | tee pack.log
           # Fail if any file outside the expected allowlist sneaks in
-          if grep -E "node_modules|\.env|\.git/" pack.log; then
+          if grep -E "node_modules|\.env|\.git/|ops/" pack.log; then
             echo "::error::tarball contains forbidden paths"
             exit 1
           fi

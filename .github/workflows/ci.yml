@@ -1,0 +1,65 @@
+name: n8n Node CI
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: n8n-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Full history: the pull-request and secret checks read the pushed commits.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: A push to develop lands through a pull request
+        if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: bash ops/ci/require-pull-request.sh
+
+      - name: Secret scan (tracked files and the pushed commits)
+        env:
+          SECRET_SCAN_RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || format('{0}..{1}', github.event.before, github.sha) }}
+        run: bash ops/ci/secret-scan.sh
+
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies (none — sanity step only)
+        run: npm install --no-audit --no-fund
+
+      - name: Syntax check
+        run: find nodes credentials -name '*.js' -exec node --check {} +
+
+      - name: Run tests
+        run: npm test --if-present
+
+      - name: Build (mirrors source → dist/)
+        run: npm run build
+
+      - name: Verify tarball contents (no leaks)
+        run: |
+          npm pack --dry-run 2>&1 | tee pack.log
+          if grep -E "node_modules|\.env|\.git/|ops/" pack.log; then
+            echo "::error::tarball contains forbidden paths"
+            exit 1
+          fi
+
+      - name: Lint CI scripts
+        run: shellcheck ops/ci/*.sh
