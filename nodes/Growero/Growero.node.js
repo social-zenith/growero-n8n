@@ -12,7 +12,8 @@
  *     MEDIA_NOT_SUPPORTED; nothing is scheduled.
  *   - accountId picks the LinkedIn account when more than one is connected
  *     (422 AMBIGUOUS_SCHEDULED_ACCOUNT without it).
- *   - Idempotency-Key makes a retried create return the original post.
+ *   - Idempotency-Key makes a retried create return the original post. The node
+ *     sends one of its own when the field is empty, for n8n's Retry On Fail.
  *   - list supports cursor pagination + status / platform / from / to / q.
  *   - update edits a post only while it is still scheduled.
  *
@@ -223,7 +224,7 @@ class Growero {
           type: 'string',
           default: '',
           displayOptions: { show: { resource: ['post'], operation: ['create'] } },
-          description: 'Optional. Repeating the same key with the same post returns the original post instead of scheduling a second one, so the node is safe under n8n retries. The same key with a different post is refused (IDEMPOTENCY_KEY_REUSED).',
+          description: 'Optional. When empty, the node makes a key per item for the current execution, so Retry On Fail does not schedule an item twice. Set your own to cover separate executions too: repeating the same key with the same post returns the original post instead of scheduling a second one. The same key with a different post is refused (IDEMPOTENCY_KEY_REUSED).',
         },
 
         // -------- UPDATE --------
@@ -315,7 +316,7 @@ class Growero {
         const postId = this.getNodeParameter('postId', i);
         response = await call({ method: 'GET', path: `/api/v1/posts/${encodeURIComponent(postId)}` });
       } else if (operation === 'create') {
-        const body = {
+        let body = {
           text: this.getNodeParameter('text', i),
           platforms: this.getNodeParameter('platforms', i) || [],
         };
@@ -329,11 +330,21 @@ class Growero {
         const mediaUrls = parseMediaCsv(this.getNodeParameter('mediaUrls', i, ''));
         if (mediaUrls.length) body.mediaUrls = mediaUrls;
 
-        const headers = {};
-        const idempotencyKey = this.getNodeParameter('idempotencyKey', i, '');
-        if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+        let key = this.getNodeParameter('idempotencyKey', i, '');
+        if (!key) {
+          // Retry On Fail runs every item again, the scheduled ones included, so an
+          // item keeps the key and the body of its first try. The body too: {{ $now }}
+          // gives a new time on every try, and the API refuses a known key with a
+          // different body. The time in the key separates two n8n databases that
+          // reach the same execution id with a copy of one workflow.
+          const { $runIndex } = this.getWorkflowDataProxy(i);
+          const item = `${this.getExecutionId()}-${this.getNode().id}-${$runIndex}-${i}`;
+          const firstTries = this.getContext('node');
+          firstTries[item] ??= { key: `${item}-${Date.now()}`, body };
+          ({ key, body } = firstTries[item]);
+        }
 
-        response = await call({ method: 'POST', path: '/api/v1/posts', body, json: true, headers });
+        response = await call({ method: 'POST', path: '/api/v1/posts', body, json: true, headers: { 'Idempotency-Key': key } });
       } else if (operation === 'update') {
         const postId = this.getNodeParameter('postId', i);
         const body = {};

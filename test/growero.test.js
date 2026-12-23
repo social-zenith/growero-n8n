@@ -60,16 +60,29 @@ beforeEach(() => {
 
 /**
  * What n8n gives a node: parameters per item and an authenticated HTTP helper.
+ * A function stands for an expression: it gets the item index and, as in n8n, is
+ * evaluated again on every try. `execution` holds what outlives one try: the ids,
+ * the run index and the node's context data.
  * The helper applies the credential exactly as GroweroApi.authenticate declares
  * (Authorization: Bearer <key>) and rejects a non-2xx the way n8n does, with the
  * response on the error. Like n8n's, it knows no base URL: a relative URL fails.
  */
-function context(parameters, { items = [{ json: {} }], credentialBaseUrl = baseUrl } = {}) {
+function context(parameters, { items = [{ json: {} }], credentialBaseUrl = baseUrl, execution = newExecution() } = {}) {
   const credential = new GroweroApi();
   assert.equal(credential.authenticate.properties.headers.Authorization, '=Bearer {{$credentials.apiKey}}');
   return {
     getInputData: () => items,
-    getNodeParameter: (name, _i, fallback) => (name in parameters ? parameters[name] : fallback),
+    getNodeParameter: (name, i, fallback) => {
+      const value = name in parameters ? parameters[name] : fallback;
+      return typeof value === 'function' ? value(i) : value;
+    },
+    getExecutionId: () => execution.id,
+    getNode: () => ({ id: 'node-1', name: 'Growero' }),
+    getWorkflowDataProxy: () => ({ $runIndex: execution.runIndex }),
+    getContext: (type) => {
+      assert.equal(type, 'node');
+      return execution.nodeContext;
+    },
     getCredentials: async (credentialName) => {
       assert.equal(credentialName, 'groweroApi');
       return { apiKey: API_KEY, baseUrl: credentialBaseUrl };
@@ -102,6 +115,7 @@ function context(parameters, { items = [{ json: {} }], credentialBaseUrl = baseU
     },
   };
 }
+const newExecution = () => ({ id: '7', runIndex: 0, nodeContext: {} });
 const run = (parameters) => new Growero().execute.call(context({ resource: 'post', ...parameters }));
 const refusal = (status, code, error) => () => ({ status, body: { success: false, code, error, message: error } });
 
@@ -130,7 +144,6 @@ test('create sends exactly { text, platforms } for a minimal post', async () => 
   assert.equal(request.path, '/api/v1/posts');
   assert.equal(request.headers.authorization, `Bearer ${API_KEY}`);
   assert.equal(request.headers['content-type'], 'application/json');
-  assert.equal(request.headers['idempotency-key'], undefined);
   assert.deepEqual(request.body, { text: 'Hello', platforms: ['linkedin'] });
   assert.deepEqual(out.json, { success: true, data: { id: 'p1' } });
 });
@@ -155,6 +168,76 @@ test('create sends accountId, workspaceId, scheduledAt and the Idempotency-Key h
     workspaceId: 'ws_1',
   });
   assert.equal(request.headers['idempotency-key'], 'run-42');
+});
+
+/**
+ * Creates posts by the API's idempotency rule: a known key returns the original
+ * post for the same body and 422 for another one. The request numbered `failOn`
+ * gets a 503. Returns the texts of the posts created.
+ */
+function schedulingApi({ failOn } = {}) {
+  const created = [];
+  const byKey = new Map();
+  let requests = 0;
+  respond = ({ headers, body }) => {
+    requests += 1;
+    if (requests === failOn) return refusal(503, 'STORAGE_UNAVAILABLE', 'Try again.')();
+    const key = headers['idempotency-key'];
+    const known = key && byKey.get(key);
+    if (known && known.body !== JSON.stringify(body)) return refusal(422, 'IDEMPOTENCY_KEY_REUSED', 'Used with a different request.')();
+    if (known) return { status: 200, body: { success: true, data: { id: known.id }, idempotent: true } };
+    const id = `p${created.push(body.text)}`;
+    if (key) byKey.set(key, { id, body: JSON.stringify(body) });
+    return { status: 201, body: { success: true, data: { id } } };
+  };
+  return created;
+}
+/** One try of a create node with an item per text, as n8n runs it. */
+function createPosts(texts, execution, parameters = {}) {
+  return new Growero().execute.call(context(
+    { resource: 'post', operation: 'create', platforms: ['linkedin'], idempotencyKey: '', text: (i) => texts[i], ...parameters },
+    { items: texts.map((text) => ({ json: { text } })), execution },
+  ));
+}
+
+test('Retry On Fail schedules each item once when the idempotency key is empty', async () => {
+  let clock = 0;
+  const expressions = {
+    'a fixed time': '2099-05-11T12:00:00Z',
+    'a time from $now, new on every try': () => new Date(Date.UTC(2099, 0, 1) + (clock += 1000)).toISOString(),
+  };
+  for (const [name, scheduledAt] of Object.entries(expressions)) {
+    const created = schedulingApi({ failOn: 2 });
+    const execution = newExecution();
+    const texts = ['Monday', 'Tuesday', 'Wednesday'];
+    await assert.rejects(createPosts(texts, execution, { scheduledAt }), /503 STORAGE_UNAVAILABLE/, name);
+    const [out] = await createPosts(texts, execution, { scheduledAt });
+    assert.deepEqual(created, texts, name);
+    assert.deepEqual(out.map((o) => o.json.data.id), ['p1', 'p2', 'p3'], name);
+  }
+});
+
+test('a node that runs twice in one execution schedules every item of both runs', async () => {
+  const created = schedulingApi();
+  const execution = newExecution();
+  await createPosts(['Monday', 'Tuesday'], execution);
+  execution.runIndex = 1; // a loop, or a second branch into the node
+  await createPosts(['Thursday', 'Friday'], execution);
+  await createPosts(['Saturday'], { ...execution, runIndex: 2 });
+  assert.deepEqual(created, ['Monday', 'Tuesday', 'Thursday', 'Friday', 'Saturday']);
+});
+
+test('the default key of one execution never matches another\'s, even with the same execution id', async (t) => {
+  // A copy of the workflow on a second n8n, or n8n with a new database, counts its
+  // executions from 1 again and keeps the node id.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2099, 0, 1) });
+  const created = schedulingApi();
+  await createPosts(['Good morning'], newExecution());
+  t.mock.timers.tick(1000);
+  await createPosts(['Good morning'], newExecution());
+  t.mock.timers.tick(1000);
+  await createPosts(['Good evening'], newExecution());
+  assert.deepEqual(created, ['Good morning', 'Good morning', 'Good evening']);
 });
 
 test('a workflow saved with another platform or media is sent as saved and fails with the API\'s code', async () => {

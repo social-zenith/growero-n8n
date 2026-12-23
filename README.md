@@ -77,7 +77,7 @@ API keys need the Growero **Pro** or **Business** plan.
 | **LinkedIn account ID** | Required when more than one LinkedIn account is connected to Growero; leave empty with one. |
 | **Workspace ID** | Optional. |
 | **Scheduled at** | ISO 8601. Empty publishes on the next scheduler tick. |
-| **Idempotency key** | Optional. Repeating the key with the same post returns the original post instead of scheduling a second one, so retries are safe. |
+| **Idempotency key** | Optional. Empty, the node makes a key per item for the current execution, so n8n's **Retry On Fail** does not schedule an item twice. Set your own to cover separate executions too: repeating the key with the same post returns the original post instead of scheduling a second one. |
 
 #### When the API refuses a request
 
