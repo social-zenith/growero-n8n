@@ -125,7 +125,7 @@ class GroweroTrigger {
               return false;
             }
             return true;
-          } catch (e) {
+          } catch {
             // If we can't reach Growero we don't claim the webhook exists;
             // n8n will call create() next, which is idempotent enough.
             return false;
@@ -168,7 +168,7 @@ class GroweroTrigger {
               headers: { Authorization: `Bearer ${credentials.apiKey}` },
               json: true,
             });
-          } catch (e) {
+          } catch {
             // Swallow — n8n still considers the webhook deactivated locally.
           }
           delete webhookData.endpointId;
