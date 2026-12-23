@@ -83,8 +83,8 @@ jobs:
           fi
           echo "Versions match: $PKG_VERSION"
 
-      - name: Install dependencies (none — sanity step only)
-        run: npm install --no-audit --no-fund
+      # No `npm install` here: neither the tests nor the build need packages, and a
+      # dev dependency must never run in a job that holds the right to publish.
 
       - name: Run tests
         run: npm test --if-present

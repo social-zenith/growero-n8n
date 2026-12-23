@@ -54,6 +54,18 @@ function verifySignature(secret, rawBody, header) {
   return constantTimeEqualHex(expected, parsed.v1);
 }
 
+/** Call Growero's webhook-endpoint API with the node's credential. */
+async function endpointsRequest(ctx, method, { path = '', body } = {}) {
+  const { baseUrl, apiKey } = await ctx.getCredentials('groweroApi');
+  return ctx.helpers.httpRequest({
+    method,
+    url: `${baseUrl.replace(/\/+$/, '')}/api/v1/webhooks/endpoints${path}`,
+    headers: { Authorization: `Bearer ${apiKey}` },
+    ...(body && { body }),
+    json: true,
+  });
+}
+
 const EVENT_OPTIONS = [
   { name: 'Post published', value: 'post.published' },
   { name: 'Post failed', value: 'post.failed' },
@@ -111,13 +123,7 @@ class GroweroTrigger {
           const webhookData = this.getWorkflowStaticData('node');
           if (!webhookData.endpointId) return false;
           try {
-            const credentials = await this.getCredentials('groweroApi');
-            const resp = await this.helpers.httpRequest({
-              method: 'GET',
-              url: `${credentials.baseUrl}/api/v1/webhooks/endpoints`,
-              headers: { Authorization: `Bearer ${credentials.apiKey}` },
-              json: true,
-            });
+            const resp = await endpointsRequest(this, 'GET');
             const found = (resp && resp.data || []).some((e) => e.id === webhookData.endpointId);
             if (!found) {
               delete webhookData.endpointId;
@@ -125,7 +131,7 @@ class GroweroTrigger {
               return false;
             }
             return true;
-          } catch (e) {
+          } catch {
             // If we can't reach Growero we don't claim the webhook exists;
             // n8n will call create() next, which is idempotent enough.
             return false;
@@ -136,15 +142,8 @@ class GroweroTrigger {
           const webhookUrl = this.getNodeWebhookUrl('default');
           const events = this.getNodeParameter('events');
           const description = this.getNodeParameter('description');
-          const credentials = await this.getCredentials('groweroApi');
 
-          const resp = await this.helpers.httpRequest({
-            method: 'POST',
-            url: `${credentials.baseUrl}/api/v1/webhooks/endpoints`,
-            headers: { Authorization: `Bearer ${credentials.apiKey}` },
-            body: { url: webhookUrl, events, description },
-            json: true,
-          });
+          const resp = await endpointsRequest(this, 'POST', { body: { url: webhookUrl, events, description } });
 
           if (!resp || !resp.data || !resp.data.id) {
             throw new Error('Growero did not return an endpoint ID');
@@ -161,14 +160,8 @@ class GroweroTrigger {
           const webhookData = this.getWorkflowStaticData('node');
           if (!webhookData.endpointId) return true;
           try {
-            const credentials = await this.getCredentials('groweroApi');
-            await this.helpers.httpRequest({
-              method: 'DELETE',
-              url: `${credentials.baseUrl}/api/v1/webhooks/endpoints/${webhookData.endpointId}`,
-              headers: { Authorization: `Bearer ${credentials.apiKey}` },
-              json: true,
-            });
-          } catch (e) {
+            await endpointsRequest(this, 'DELETE', { path: `/${webhookData.endpointId}` });
+          } catch {
             // Swallow — n8n still considers the webhook deactivated locally.
           }
           delete webhookData.endpointId;
@@ -185,10 +178,13 @@ class GroweroTrigger {
     const secret = webhookData.signingSecret;
     const header = req.headers['x-growero-signature'];
 
-    // raw body for HMAC: n8n parses JSON body, so we re-stringify with the
-    // same canonical form Growero used. Growero signs JSON.stringify(payload)
-    // — see webhookSignature.sign() in the backend service.
-    const rawBody = JSON.stringify(req.body || {});
+    // The signature covers the exact bytes Growero sent, so verify those when
+    // n8n kept them (req.rawBody). Re-serialising the parsed body is only a
+    // fallback: it matches what Growero signs (JSON.stringify of the payload)
+    // except where parsing reorders keys, e.g. integer-like keys.
+    const rawBody = req.rawBody !== undefined && req.rawBody !== null
+      ? (Buffer.isBuffer(req.rawBody) ? req.rawBody.toString('utf8') : String(req.rawBody))
+      : JSON.stringify(req.body || {});
 
     if (!secret) {
       return { webhookResponse: { statusCode: 401, body: 'No signing secret stored' } };
@@ -215,4 +211,4 @@ class GroweroTrigger {
   }
 }
 
-module.exports = { GroweroTrigger };
+module.exports = { GroweroTrigger, verifySignature };

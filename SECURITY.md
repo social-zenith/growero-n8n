@@ -59,7 +59,9 @@ maintainers, we have audited our publish posture:
 - Maintainer accounts use 2FA with hardware keys.
 - Granular access tokens for CI publishing (no classic tokens).
 - `--provenance` flag on every publish.
-- No `postinstall`/`preinstall` scripts in this package or any of its
-  (currently zero) dependencies.
+- No `postinstall`/`preinstall` scripts in this package, which has zero
+  runtime dependencies.
+- Development tools (ESLint) are never installed in the CI job that publishes
+  to npm.
 - Lock-file is shipped only for our development; published consumers
   install our hoisted minimum.

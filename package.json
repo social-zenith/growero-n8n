@@ -1,7 +1,7 @@
 {
   "name": "n8n-nodes-growero",
   "version": "0.2.1",
-  "description": "n8n community node for Growero — schedule social posts, list scheduled, fetch analytics from any workflow. Supports LinkedIn, X, Facebook, Instagram, Threads, Bluesky, TikTok, Reddit, Pinterest.",
+  "description": "n8n community node for Growero — schedule LinkedIn posts, list and manage scheduled posts, and react to publish events from any workflow.",
   "license": "MIT",
   "author": {
     "name": "Yash Khivasara",
@@ -52,7 +52,13 @@
     "clean": "rm -rf dist",
     "build": "npm run clean && mkdir -p dist/nodes/Growero dist/credentials && cp -R nodes/Growero/* dist/nodes/Growero/ && cp -R credentials/* dist/credentials/",
     "prepublishOnly": "npm run build",
-    "lint": "echo 'plug eslint here when ready'"
+    "lint": "eslint .",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint": "10.17.0",
+    "globals": "17.15.0"
   },
   "private": false
 }

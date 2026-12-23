@@ -25,19 +25,22 @@ this short doc before opening anything.
 
 ## Development setup
 
-Requirements: Node ≥ 18.
+Requirements: Node 22.13 or newer (ESLint needs it; the published node itself runs
+on Node ≥ 18).
 
 ```bash
 git clone https://github.com/social-zenith/growero-n8n.git
 cd growero-n8n
-npm install                 # installs nothing (zero deps); creates lockfile
+npm install                 # dev tools only (ESLint); the package has zero runtime deps
+npm run lint                # ESLint over the source and tests
+npm test                    # contract tests against a stub API server
 npm run build               # mirrors source → dist/
 ```
 
 ## Before opening a PR
 
 1. **Branch** off `develop`, not `main` — that's where work lands first.
-2. **Run the build** — `npm run build` must succeed.
+2. **Run the checks** — `npm run lint`, `npm test` and `npm run build` must succeed.
 3. **Smoke-test in n8n** — install the local tarball into a real n8n instance:
    ```bash
    npm pack
