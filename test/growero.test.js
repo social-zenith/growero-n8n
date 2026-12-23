@@ -300,13 +300,12 @@ test('the trigger accepts a signed delivery and emits the event; a forged one ge
   assert.equal(unsigned.webhookResponse.statusCode, 401);
 });
 
-test('activating the trigger registers the webhook URL and keeps the returned secret', async () => {
-  respond = () => ({ status: 201, body: { success: true, data: { id: 'ep_1', signingSecret: 'whsec_once' } } });
-  const staticData = {};
-  const ctx = {
+/** What n8n gives the trigger's webhook methods, with node static data to inspect. */
+function triggerContext(staticData, { credentialBaseUrl = baseUrl } = {}) {
+  return {
     getNodeWebhookUrl: () => 'https://n8n.example/webhook/growero',
     getNodeParameter: (name) => ({ events: ['post.published', 'post.failed'], description: 'n8n trigger' }[name]),
-    getCredentials: async () => ({ baseUrl, apiKey: API_KEY }),
+    getCredentials: async () => ({ baseUrl: credentialBaseUrl, apiKey: API_KEY }),
     getWorkflowStaticData: () => staticData,
     helpers: {
       httpRequest: async (options) => {
@@ -315,11 +314,18 @@ test('activating the trigger registers the webhook URL and keeps the returned se
           headers: { 'Content-Type': 'application/json', ...options.headers },
           body: options.body ? JSON.stringify(options.body) : undefined,
         });
-        return response.json();
+        if (!response.ok) throw new Error(`Request failed with status code ${response.status}`);
+        return response.status === 204 ? undefined : response.json();
       },
     },
   };
-  assert.equal(await new GroweroTrigger().webhookMethods.default.create.call(ctx), true);
+}
+const { checkExists, create, delete: remove } = new GroweroTrigger().webhookMethods.default;
+
+test('activating the trigger registers the webhook URL and keeps the returned secret', async () => {
+  respond = () => ({ status: 201, body: { success: true, data: { id: 'ep_1', signingSecret: 'whsec_once' } } });
+  const staticData = {};
+  assert.equal(await create.call(triggerContext(staticData)), true);
   assert.equal(seen[0].method, 'POST');
   assert.equal(seen[0].path, '/api/v1/webhooks/endpoints');
   assert.equal(seen[0].headers.authorization, `Bearer ${API_KEY}`);
@@ -327,4 +333,43 @@ test('activating the trigger registers the webhook URL and keeps the returned se
     url: 'https://n8n.example/webhook/growero', events: ['post.published', 'post.failed'], description: 'n8n trigger',
   });
   assert.deepEqual(staticData, { endpointId: 'ep_1', signingSecret: 'whsec_once' });
+});
+
+test('the trigger looks its endpoint up and forgets one Growero no longer has', async () => {
+  respond = () => ({ status: 200, body: { success: true, data: [{ id: 'ep_1' }] } });
+  assert.equal(await checkExists.call(triggerContext({})), false);
+  assert.equal(seen.length, 0); // nothing registered yet, nothing to ask
+
+  const known = { endpointId: 'ep_1', signingSecret: 'whsec_once' };
+  assert.equal(await checkExists.call(triggerContext(known)), true);
+  assert.deepEqual([seen[0].method, seen[0].path], ['GET', '/api/v1/webhooks/endpoints']);
+  assert.equal(seen[0].headers.authorization, `Bearer ${API_KEY}`);
+  assert.deepEqual(known, { endpointId: 'ep_1', signingSecret: 'whsec_once' });
+
+  const gone = { endpointId: 'ep_2', signingSecret: 'whsec_old' };
+  assert.equal(await checkExists.call(triggerContext(gone)), false);
+  assert.deepEqual(gone, {});
+
+  // An API that cannot answer is not proof the endpoint is gone: keep the secret.
+  respond = () => ({ status: 500, body: { success: false } });
+  assert.equal(await checkExists.call(triggerContext(known)), false);
+  assert.deepEqual(known, { endpointId: 'ep_1', signingSecret: 'whsec_once' });
+});
+
+test('deactivating the trigger deletes its endpoint and always clears the stored secret', async () => {
+  for (const status of [204, 500]) {
+    seen = [];
+    respond = () => ({ status });
+    const staticData = { endpointId: 'ep_1', signingSecret: 'whsec_once' };
+    assert.equal(await remove.call(triggerContext(staticData)), true);
+    assert.deepEqual([seen[0].method, seen[0].path], ['DELETE', '/api/v1/webhooks/endpoints/ep_1']);
+    assert.equal(seen[0].headers.authorization, `Bearer ${API_KEY}`);
+    assert.deepEqual(staticData, {});
+  }
+});
+
+test('the trigger accepts a base URL with a trailing slash, as the credential test does', async () => {
+  respond = () => ({ status: 201, body: { success: true, data: { id: 'ep_1', signingSecret: 'whsec_once' } } });
+  await create.call(triggerContext({}, { credentialBaseUrl: `${baseUrl}/` }));
+  assert.equal(seen[0].path, '/api/v1/webhooks/endpoints');
 });

@@ -54,6 +54,18 @@ function verifySignature(secret, rawBody, header) {
   return constantTimeEqualHex(expected, parsed.v1);
 }
 
+/** Call Growero's webhook-endpoint API with the node's credential. */
+async function endpointsRequest(ctx, method, { path = '', body } = {}) {
+  const { baseUrl, apiKey } = await ctx.getCredentials('groweroApi');
+  return ctx.helpers.httpRequest({
+    method,
+    url: `${baseUrl.replace(/\/+$/, '')}/api/v1/webhooks/endpoints${path}`,
+    headers: { Authorization: `Bearer ${apiKey}` },
+    ...(body && { body }),
+    json: true,
+  });
+}
+
 const EVENT_OPTIONS = [
   { name: 'Post published', value: 'post.published' },
   { name: 'Post failed', value: 'post.failed' },
@@ -111,13 +123,7 @@ class GroweroTrigger {
           const webhookData = this.getWorkflowStaticData('node');
           if (!webhookData.endpointId) return false;
           try {
-            const credentials = await this.getCredentials('groweroApi');
-            const resp = await this.helpers.httpRequest({
-              method: 'GET',
-              url: `${credentials.baseUrl}/api/v1/webhooks/endpoints`,
-              headers: { Authorization: `Bearer ${credentials.apiKey}` },
-              json: true,
-            });
+            const resp = await endpointsRequest(this, 'GET');
             const found = (resp && resp.data || []).some((e) => e.id === webhookData.endpointId);
             if (!found) {
               delete webhookData.endpointId;
@@ -136,15 +142,8 @@ class GroweroTrigger {
           const webhookUrl = this.getNodeWebhookUrl('default');
           const events = this.getNodeParameter('events');
           const description = this.getNodeParameter('description');
-          const credentials = await this.getCredentials('groweroApi');
 
-          const resp = await this.helpers.httpRequest({
-            method: 'POST',
-            url: `${credentials.baseUrl}/api/v1/webhooks/endpoints`,
-            headers: { Authorization: `Bearer ${credentials.apiKey}` },
-            body: { url: webhookUrl, events, description },
-            json: true,
-          });
+          const resp = await endpointsRequest(this, 'POST', { body: { url: webhookUrl, events, description } });
 
           if (!resp || !resp.data || !resp.data.id) {
             throw new Error('Growero did not return an endpoint ID');
@@ -161,13 +160,7 @@ class GroweroTrigger {
           const webhookData = this.getWorkflowStaticData('node');
           if (!webhookData.endpointId) return true;
           try {
-            const credentials = await this.getCredentials('groweroApi');
-            await this.helpers.httpRequest({
-              method: 'DELETE',
-              url: `${credentials.baseUrl}/api/v1/webhooks/endpoints/${webhookData.endpointId}`,
-              headers: { Authorization: `Bearer ${credentials.apiKey}` },
-              json: true,
-            });
+            await endpointsRequest(this, 'DELETE', { path: `/${webhookData.endpointId}` });
           } catch {
             // Swallow — n8n still considers the webhook deactivated locally.
           }
