@@ -23,6 +23,8 @@ let server;
 let baseUrl;
 /** Requests received: { method, path, query, headers, body }. */
 let seen = [];
+/** The `url` option of every request the action node made, as passed to n8n. */
+let sentUrls = [];
 /** (request) => { status, body } for the next requests. */
 let respond;
 
@@ -52,6 +54,7 @@ before(async () => {
 after(() => new Promise((r) => server.close(r)));
 beforeEach(() => {
   seen = [];
+  sentUrls = [];
   respond = () => ({ status: 200, body: { success: true, data: { id: 'p1' } } });
 });
 
@@ -59,18 +62,23 @@ beforeEach(() => {
  * What n8n gives a node: parameters per item and an authenticated HTTP helper.
  * The helper applies the credential exactly as GroweroApi.authenticate declares
  * (Authorization: Bearer <key>) and rejects a non-2xx the way n8n does, with the
- * response on the error.
+ * response on the error. Like n8n's, it knows no base URL: a relative URL fails.
  */
-function context(parameters, { items = [{ json: {} }] } = {}) {
+function context(parameters, { items = [{ json: {} }], credentialBaseUrl = baseUrl } = {}) {
   const credential = new GroweroApi();
   assert.equal(credential.authenticate.properties.headers.Authorization, '=Bearer {{$credentials.apiKey}}');
   return {
     getInputData: () => items,
     getNodeParameter: (name, _i, fallback) => (name in parameters ? parameters[name] : fallback),
+    getCredentials: async (credentialName) => {
+      assert.equal(credentialName, 'groweroApi');
+      return { apiKey: API_KEY, baseUrl: credentialBaseUrl };
+    },
     helpers: {
       async httpRequestWithAuthentication(credentialName, options) {
         assert.equal(credentialName, 'groweroApi');
-        const url = new URL(options.url, baseUrl);
+        sentUrls.push(options.url);
+        const url = new URL(options.url);
         for (const [k, v] of Object.entries(options.qs || {})) url.searchParams.set(k, String(v));
         const response = await fetch(url, {
           method: options.method,
@@ -176,6 +184,30 @@ test('the account refusal a multi-account user gets names accountId', async () =
     run({ operation: 'create', text: 'Hello', platforms: ['linkedin'] }),
     /Growero API 422 AMBIGUOUS_SCHEDULED_ACCOUNT: Several LinkedIn accounts are connected\. Pass accountId\./,
   );
+});
+
+test('every operation calls the full URL built from the credential\'s base URL', async () => {
+  // n8n applies requestDefaults only to nodes without execute(), so the node has to
+  // build the whole URL itself.
+  assert.equal(new Growero().description.requestDefaults, undefined);
+  const operations = [
+    [{ operation: 'list', limit: 5 }, 'GET', '/api/v1/posts'],
+    [{ operation: 'get', postId: 'p1' }, 'GET', '/api/v1/posts/p1'],
+    [{ operation: 'create', text: 'Hello', platforms: ['linkedin'] }, 'POST', '/api/v1/posts'],
+    [{ operation: 'update', postId: 'p1', updateText: 'x' }, 'PATCH', '/api/v1/posts/p1'],
+    [{ operation: 'delete', postId: 'p1' }, 'DELETE', '/api/v1/posts/p1'],
+  ];
+  // The credential test accepts a base URL with a trailing slash, so the node must too.
+  for (const credentialBaseUrl of [baseUrl, `${baseUrl}/`]) {
+    for (const [parameters, method, path] of operations) {
+      seen = [];
+      sentUrls = [];
+      respond = () => ({ status: 200, body: { success: true, data: [] } });
+      await new Growero().execute.call(context({ resource: 'post', ...parameters }, { credentialBaseUrl }));
+      assert.deepEqual(sentUrls, [`${baseUrl}${path}`]);
+      assert.deepEqual(seen.map((r) => [r.method, r.path]), [[method, path]]);
+    }
+  }
 });
 
 test('list sends limit and filters as query parameters and follows the cursor', async () => {

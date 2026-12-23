@@ -64,10 +64,6 @@ class Growero {
       credentials: [
         { name: 'groweroApi', required: true },
       ],
-      requestDefaults: {
-        baseURL: '={{$credentials.baseUrl}}',
-        headers: { Accept: 'application/json' },
-      },
       properties: [
         {
           displayName: 'Resource',
@@ -268,10 +264,13 @@ class Growero {
       return String(s).split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
     };
 
-    // Every API call goes through here so a refusal carries the API's code.
-    const call = async (options) => {
+    // Every API call goes through here: n8n's helper needs a full URL and knows no
+    // base URL, and a refusal has to carry the API's code.
+    const call = async ({ path, ...options }) => {
+      const { baseUrl } = await this.getCredentials('groweroApi');
+      const url = `${baseUrl.replace(/\/+$/, '')}${path}`;
       try {
-        return await this.helpers.httpRequestWithAuthentication.call(this, 'groweroApi', options);
+        return await this.helpers.httpRequestWithAuthentication.call(this, 'groweroApi', { ...options, url });
       } catch (err) {
         throw groweroError(err);
       }
@@ -299,9 +298,7 @@ class Growero {
           if (filters.q) qs.q = filters.q;
           if (cursor) qs.cursor = cursor;
 
-          const resp = await call(
-          { method: 'GET', url: '/api/v1/posts', qs },
-          );
+          const resp = await call({ method: 'GET', path: '/api/v1/posts', qs });
           for (const row of (resp.data || [])) collected.push(row);
           cursor = resp.pagination && resp.pagination.nextCursor;
           pageNo += 1;
@@ -316,9 +313,7 @@ class Growero {
       let response;
       if (operation === 'get') {
         const postId = this.getNodeParameter('postId', i);
-        response = await call(
-          { method: 'GET', url: `/api/v1/posts/${encodeURIComponent(postId)}` },
-        );
+        response = await call({ method: 'GET', path: `/api/v1/posts/${encodeURIComponent(postId)}` });
       } else if (operation === 'create') {
         const body = {
           text: this.getNodeParameter('text', i),
@@ -338,9 +333,7 @@ class Growero {
         const idempotencyKey = this.getNodeParameter('idempotencyKey', i, '');
         if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
 
-        response = await call(
-          { method: 'POST', url: '/api/v1/posts', body, json: true, headers },
-        );
+        response = await call({ method: 'POST', path: '/api/v1/posts', body, json: true, headers });
       } else if (operation === 'update') {
         const postId = this.getNodeParameter('postId', i);
         const body = {};
@@ -353,14 +346,10 @@ class Growero {
         const mediaUrls = parseMediaCsv(this.getNodeParameter('mediaUrls', i, ''));
         if (mediaUrls.length) body.mediaUrls = mediaUrls;
 
-        response = await call(
-          { method: 'PATCH', url: `/api/v1/posts/${encodeURIComponent(postId)}`, body, json: true },
-        );
+        response = await call({ method: 'PATCH', path: `/api/v1/posts/${encodeURIComponent(postId)}`, body, json: true });
       } else if (operation === 'delete') {
         const postId = this.getNodeParameter('postId', i);
-        response = await call(
-          { method: 'DELETE', url: `/api/v1/posts/${encodeURIComponent(postId)}` },
-        );
+        response = await call({ method: 'DELETE', path: `/api/v1/posts/${encodeURIComponent(postId)}` });
         response = response || { deleted: true };
       } else {
         throw new Error(`Unsupported ${resource}/${operation}`);
